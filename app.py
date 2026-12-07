@@ -1,25 +1,21 @@
 """Local synthetic-only social API. No authentication; do not use real data.
 
-Run: python app.py --db PATH [--port 8080] [--mode baseline|candidate]
+Run with DATABASE_URL set: python app.py [--port 8080] [--mode baseline|candidate]
 GET /users, /posts, /comments, /likes lists records. POST to those paths
-creates records; POST /reset restores the deterministic seed. POST bodies are
+creates records. POST bodies are
 JSON objects containing respectively name, user_id/text, post_id/user_id/text,
-and post_id/user_id. A database is seeded only when first initialized.
+and post_id/user_id. The database and its data are provided separately.
 """
 import argparse
-from contextlib import closing
 import json
-import sqlite3
+import os
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import psycopg
+from psycopg import errors, sql
+from psycopg.rows import dict_row
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS comments (id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id), user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS likes (id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id), user_id INTEGER NOT NULL REFERENCES users(id), UNIQUE(post_id, user_id));
-CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY);
-"""
 FIELDS = {
     "users": ("name",),
     "posts": ("user_id", "text"),
@@ -43,36 +39,17 @@ def read_body(handler, length):
 
 
 class Store:
-    def __init__(self, path):
-        self.path = str(path)
-        with closing(self.connect()) as db, db:
-            db.executescript(SCHEMA)
-            if not db.execute("SELECT 1 FROM metadata WHERE key='seeded'").fetchone():
-                self._reset(db)
+    def __init__(self, url):
+        self.url = url
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        return db
-
-    @staticmethod
-    def _reset(db):
-        for table in ("likes", "comments", "posts", "users"):
-            db.execute("DELETE FROM " + table)
-        db.execute("INSERT INTO users VALUES (1, 'Synthetic Alice'), (2, 'Synthetic Bob')")
-        db.execute("INSERT INTO posts VALUES (1, 1, 'Hello from synthetic Alice')")
-        db.execute("INSERT INTO comments VALUES (1, 1, 2, 'Synthetic comment')")
-        db.execute("INSERT INTO likes VALUES (1, 1, 2)")
-        db.execute("INSERT OR IGNORE INTO metadata VALUES ('seeded')")
-
-    def reset(self):
-        with closing(self.connect()) as db, db:
-            self._reset(db)
+        return psycopg.connect(self.url, connect_timeout=10, row_factory=dict_row)
 
     def list(self, table):
-        with closing(self.connect()) as db:
-            return [dict(row) for row in db.execute("SELECT * FROM " + table + " ORDER BY id")]
+        with self.connect() as db:
+            return db.execute(
+                sql.SQL("SELECT * FROM {} ORDER BY id LIMIT 100").format(sql.Identifier(table))
+            ).fetchall()
 
     def create(self, table, data):
         fields = FIELDS[table]
@@ -81,15 +58,20 @@ class Store:
         for field in fields:
             value = data[field]
             if field.endswith("_id"):
-                if type(value) is not int or value < 1:
-                    raise ValueError(field + " must be a positive integer")
-            elif not isinstance(value, str) or not value.strip() or len(value) > 1000:
+                if type(value) is not int or not 1 <= value <= 2147483647:
+                    raise ValueError(field + " must be a positive 32-bit integer")
+            elif (not isinstance(value, str) or not value.strip() or len(value) > 1000
+                  or "\0" in value):
                 raise ValueError(field + " must be a nonempty string of at most 1000 characters")
-        with closing(self.connect()) as db, db:
-            cursor = db.execute(
-                "INSERT INTO " + table + " (" + ",".join(fields) + ") VALUES (" +
-                ",".join("?" for _ in fields) + ")", tuple(data[f] for f in fields))
-            return dict(db.execute("SELECT * FROM " + table + " WHERE id=?", (cursor.lastrowid,)).fetchone())
+        with self.connect() as db:
+            return db.execute(
+                sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING *").format(
+                    sql.Identifier(table),
+                    sql.SQL(", ").join(map(sql.Identifier, fields)),
+                    sql.SQL(", ").join(sql.Placeholder() for _ in fields),
+                ),
+                tuple(data[field] for field in fields),
+            ).fetchone()
 
 
 def handler_for(store, mode="baseline"):
@@ -110,15 +92,16 @@ def handler_for(store, mode="baseline"):
             self.wfile.write(body)
 
         def route(self, method):
-            if self.headers.get("Host") not in {
+            host = self.headers.get("Host", "")
+            if host not in {
                 "127.0.0.1:" + str(self.server.server_port),
                 "localhost:" + str(self.server.server_port),
-            }:
+            } and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\.localhost:8080", host):
                 return self.send_json(400, {"error": "loopback host required"})
             table = self.path.removeprefix("/")
             if method == "GET" and table in FIELDS:
                 return self.send_json(200, store.list(table))
-            if method == "POST" and (table in FIELDS or self.path == "/reset"):
+            if method == "POST" and table in FIELDS:
                 if self.headers.get("Transfer-Encoding"):
                     return self.send_json(400, {"error": "transfer encoding not supported"})
                 if self.headers.get_content_type() != "application/json":
@@ -128,32 +111,26 @@ def handler_for(store, mode="baseline"):
                     if not 0 < length <= 16384:
                         raise ValueError("invalid content length")
                     data = json.loads(read_body(self, length))
-                    if self.path == "/reset":
-                        if data != {}:
-                            raise ValueError("reset requires an empty object")
-                        store.reset()
-                        return self.send_json(200, {"reset": True})
                     try:
                         created = store.create(table, data)
-                    except sqlite3.IntegrityError as exc:
-                        if (mode != "candidate" or table != "likes" or
-                                getattr(exc, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE"):
+                    except errors.UniqueViolation:
+                        if mode != "candidate" or table != "likes":
                             raise
-                        with closing(store.connect()) as db:
+                        with store.connect() as db:
                             existing = db.execute(
-                                "SELECT * FROM likes WHERE post_id=? AND user_id=?",
+                                "SELECT * FROM likes WHERE post_id=%s AND user_id=%s",
                                 (data["post_id"], data["user_id"]),
                             ).fetchone()
                         if existing is None:
                             raise
-                        return self.send_json(200, dict(existing))
+                        return self.send_json(200, existing)
                     return self.send_json(201, created)
                 except TimeoutError:
                     self.close_connection = True
                     return self.send_json(408, {"error": "request body timeout"})
                 except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                     return self.send_json(400, {"error": str(exc)})
-                except sqlite3.IntegrityError:
+                except (errors.ForeignKeyViolation, errors.UniqueViolation):
                     return self.send_json(409, {"error": "invalid reference or duplicate like"})
             return self.send_json(404, {"error": "not found"})
 
@@ -172,11 +149,12 @@ def make_server(store, port, mode="baseline"):
 
 def main():
     parser = argparse.ArgumentParser(description="Local synthetic-only social API; do not use real data")
-    parser.add_argument("--db", required=True, help="SQLite database path")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--mode", choices=("baseline", "candidate"), default="baseline")
     args = parser.parse_args()
-    server = make_server(Store(args.db), args.port, args.mode)
+    if not os.environ.get("DATABASE_URL"):
+        parser.error("set DATABASE_URL to a PostgreSQL database")
+    server = make_server(Store(os.environ["DATABASE_URL"]), args.port, args.mode)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

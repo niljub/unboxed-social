@@ -1,22 +1,21 @@
 # Synthetic social API
 
-A small, standard-library Python API for experimenting with baseline and
-candidate behavior in Unboxed. It is an independent example, not an Unboxed
-integration or production service. Use synthetic data only.
+A small Python and PostgreSQL API for experimenting with baseline and
+candidate behavior in Unboxed. Use synthetic data only.
 
 ## Run
 
-Python 3.10 or newer is required. From this directory:
+Python 3.10 or newer and a PostgreSQL database are required. Unboxed provides
+the schema and synthetic data when creating a copy. To run locally against an
+already prepared database:
 
 ```sh
-python app.py --db baseline.db --port 8080 --mode baseline
-python app.py --db candidate.db --port 8081 --mode candidate
+python -m pip install --only-binary=:all: -r requirements.txt
+DATABASE_URL=postgresql://postgres@127.0.0.1/app python app.py --mode baseline
 ```
 
-Run these in separate terminals. Each database is initialized with the same
-deterministic synthetic seed and persists until reset or deleted. Use separate
-database files to compare independent state. Stop each process with Ctrl+C.
-The default mode is `baseline`, and the default port is 8080.
+Use separate databases and ports to compare independent state. Stop each process
+with Ctrl+C. The default mode is `baseline`, and the default port is 8080.
 
 For example:
 
@@ -32,7 +31,7 @@ mode labels do not identify pinned builds or deployed environments.
 
 ## API
 
-GET returns a JSON array, and POST creates a record from a JSON object:
+GET returns the first 100 records in ID order, and POST creates a record from a JSON object:
 
 | Path | POST fields |
 | --- | --- |
@@ -42,19 +41,18 @@ GET returns a JSON array, and POST creates a record from a JSON object:
 | `/likes` | `post_id`, `user_id` |
 
 IDs must be positive integers referring to existing records. Text must be
-nonempty and at most 1000 characters. POST `/reset` with `{}` restores the
-seed, deleting all existing records in that database. Invalid input returns
-400, invalid references or duplicate baseline likes return 409, and unknown
-paths return 404. POST requires `Content-Type: application/json`.
+nonempty and at most 1000 characters. Invalid input returns 400, invalid
+references or duplicate baseline likes return 409, and unknown paths return
+404. POST requires `Content-Type: application/json`. Use Unboxed to reset a copy.
 
 ## Tests
 
 ```sh
-python -m unittest discover -s tests -v
+DATABASE_URL=postgresql://postgres@127.0.0.1/app python -m unittest discover -s tests -v
 ```
 
-Tests use temporary SQLite files and local loopback sockets; no external
-services are needed.
+Tests create and delete their own PostgreSQL schemas. Use a disposable database
+and a role that can create schemas.
 
 ## Safety and limitations
 
@@ -63,4 +61,4 @@ authorization. It binds to IPv4 loopback and checks the Host header, but these
 are not a complete security boundary against local processes or browser
 requests. Do not expose it to a network, use real or sensitive data, or rely
 on it for production. The API has no pagination, TLS, migrations, or resource
-limits beyond request body and field size checks. Reset is destructive.
+limits beyond request body and field size checks.
